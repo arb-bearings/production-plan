@@ -3,12 +3,30 @@ import dbConnect from '@/lib/db';
 import Record from '@/models/Record';
 import ProductionPlan from '@/models/ProductionPlan';
 import PlanItem from '@/models/PlanItem';
-import { importRecords } from '@/lib/record-import';
+import { importRecords, prepareRecords } from '@/lib/record-import';
+import { RecordUpload, RecordUploadBatch } from '@/models/RecordUpload';
+import { handleStagedImport } from '@/lib/staged-record-import';
+
+export const maxDuration = 300;
 
 export async function GET(request) {
   try {
     await dbConnect();
-    
+    const params = new URL(request.url).searchParams;
+    if (params.has('cursor')) {
+      const cursor = params.get('cursor');
+      if (cursor && !/^[a-f0-9]{24}$/i.test(cursor)) return NextResponse.json({ success: false, error: 'Invalid records cursor.' }, { status: 400 });
+      const candidates = await Record.find(cursor ? { _id: { $gt: cursor } } : {}, { __v: 0, createdAt: 0, updatedAt: 0 }).sort({ _id: 1 }).limit(1000).lean();
+      const records = [];
+      let bytes = 1024, lastId = cursor;
+      for (const row of candidates) {
+        const { _id, ...record } = row;
+        const size = Buffer.byteLength(JSON.stringify(record), 'utf8') + 1;
+        if (records.length && bytes + size > 1000000) break;
+        records.push(record); bytes += size; lastId = String(_id);
+      }
+      return NextResponse.json({ success: true, records, nextCursor: records.length ? lastId : null });
+    }
     const count = await Record.countDocuments();
     if (count === 0) {
       return NextResponse.json({ success: true, count: 0, records: [] });
@@ -35,6 +53,10 @@ export async function POST(request) {
   try {
     await dbConnect();
     const body = await request.json();
+    if (['start', 'batch', 'finish'].includes(body.action)) {
+      const result = await handleStagedImport({ Upload: RecordUpload, Batch: RecordUploadBatch, Record, prepareRecords, importRecords }, body);
+      return NextResponse.json({ success: true, ...result });
+    }
     const result = await importRecords(Record, body.rows, body.mode || (body.action === 'skip' ? 'append' : 'overwrite'));
     return NextResponse.json({ success: true, ...result });
 

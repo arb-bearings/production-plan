@@ -7,6 +7,7 @@ import * as XLSX from 'xlsx';
 import Papa from 'papaparse';
 import { jsPDF } from 'jspdf';
 import 'jspdf-autotable';
+import { splitUploadRows, readApiResponse } from '@/lib/upload-client';
 
 import LoginPage from '@/components/LoginPage';
 import HeaderUserMenu from '@/components/HeaderUserMenu';
@@ -257,14 +258,17 @@ export default function Home() {
   const fetchRecords = async () => {
     try {
       setIsRecordsLoading(true);
-      const res = await fetch('/api/records');
-      const data = await res.json();
-      if (data.success) {
-        setRecords(data.records || []);
-        // Set full record list in preview (paginated)
-        setUploaderPreview(data.records || []);
-        setUploaderPreviewPage(1);
-      }
+      const loaded = [];
+      let cursor = '';
+      do {
+        const data = await readApiResponse(await fetch(`/api/records?cursor=${encodeURIComponent(cursor)}`));
+        loaded.push(...data.records);
+        cursor = data.nextCursor;
+      } while (cursor);
+      loaded.sort((a, b) => b.year - a.year || String(a.month || '').localeCompare(String(b.month || '')));
+      setRecords(loaded);
+      setUploaderPreview(loaded);
+      setUploaderPreviewPage(1);
     } catch (err) {
       console.error("Error fetching records:", err);
     } finally {
@@ -1623,12 +1627,17 @@ export default function Home() {
     setIsUploading(true);
     setUploadProgress({ text: 'Saving records...', percent: 50, remaining: 'Checking duplicates on the server...' });
     try {
-      const res = await fetch('/api/records', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rows: rowsToUpload, mode })
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) throw new Error(data.error || 'Import failed');
+      const batches = splitUploadRows(rowsToUpload);
+      const post = async body => readApiResponse(await fetch('/api/records', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body)
+      }));
+      const { uploadId } = await post({ action: 'start', mode, totalBatches: batches.length });
+      for (let index = 0; index < batches.length; index++) {
+        setUploadProgress({ text: `Uploading batch ${index + 1} of ${batches.length}...`, percent: Math.round(10 + 70 * index / batches.length), remaining: 'Preparing records safely...' });
+        await post({ action: 'batch', uploadId, index, rows: batches[index] });
+      }
+      setUploadProgress({ text: 'Saving records...', percent: 85, remaining: 'Checking duplicates on the server...' });
+      const data = await post({ action: 'finish', uploadId });
       await fetchRecords();
       alert((mode === 'new' ? 'Dataset replaced' : 'Data appended') + '. Added: ' + data.insertedCount + '. Duplicates skipped: ' + (data.skippedCount || 0) + '.');
     } catch (err) { alert('Import request failed: ' + err.message); }
