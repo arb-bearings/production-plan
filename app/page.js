@@ -13,53 +13,12 @@ import HeaderUserMenu from '@/components/HeaderUserMenu';
 import UserManagementModal from '@/components/UserManagementModal';
 import ChangePasswordModal from '@/components/ChangePasswordModal';
 import ConfigureDispatchesModal from '@/components/ConfigureDispatchesModal';
+import { getBaselineMonths as getCYBaselineMonths, getPreviousYearForwardMonths as getPYBaselineMonths } from '@/lib/planning-engine';
 
 const MONTH_NAMES = [
   "January", "February", "March", "April", "May", "June",
   "July", "August", "September", "October", "November", "December"
 ];
-
-function getCYBaselineMonths(startMonth, startYear, N) {
-  const months = [];
-  let curM = startMonth - 1;
-  let curY = startYear;
-  if (curM <= 0) {
-    curM = 12;
-    curY -= 1;
-  }
-  for (let i = 0; i < N; i++) {
-    months.push({
-      monthNum: curM,
-      monthName: MONTH_NAMES[curM - 1],
-      year: curY
-    });
-    curM--;
-    if (curM <= 0) {
-      curM = 12;
-      curY -= 1;
-    }
-  }
-  return months.reverse();
-}
-
-function getPYBaselineMonths(startMonth, startYear, N) {
-  const months = [];
-  let curM = startMonth;
-  let curY = startYear - 1;
-  for (let i = 0; i < N; i++) {
-    months.push({
-      monthNum: curM,
-      monthName: MONTH_NAMES[curM - 1],
-      year: curY
-    });
-    curM++;
-    if (curM > 12) {
-      curM = 1;
-      curY += 1;
-    }
-  }
-  return months;
-}
 
 export default function Home() {
   // --- STATE LAYER ---
@@ -169,8 +128,7 @@ export default function Home() {
   const [uploaderPreview, setUploaderPreview] = useState([]);
   const [uploaderPreviewPage, setUploaderPreviewPage] = useState(1);
   const [tempUploadRows, setTempUploadRows] = useState([]);
-  const [showDuplicateModal, setShowDuplicateModal] = useState(false);
-  const [duplicateCount, setDuplicateCount] = useState(0);
+  const [uploadMode, setUploadMode] = useState("append");
   const [isDragOver, setIsDragOver] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(null);
@@ -1394,7 +1352,7 @@ export default function Home() {
     processFile(file);
   };
 
-  const processRawRows = (rawRows) => {
+  const processRawRows = async (rawRows) => {
     try {
       // 1. Standardize Headers (compiled keymap)
       const HEADER_MAP = {
@@ -1648,33 +1606,10 @@ export default function Home() {
       setUploaderPreviewPage(1);
       setTempUploadRows(finalRows);
 
-      // Check duplicates against existing database records
-      const existingKeys = new Set(records.map(r => {
-        const u = String(r.unit || "").trim().toLowerCase();
-        const m = String(r.month || "").trim().toLowerCase();
-        const y = String(r.year || "").trim();
-        const p = String(r.partyName || "").trim().toLowerCase();
-        const b = String(r.bearingNo || "").trim().toLowerCase();
-        return `${u}|${m}|${y}|${p}|${b}`;
-      }));
-
-      const duplicates = finalRows.filter(r => {
-        const u = String(r.unit || "").trim().toLowerCase();
-        const m = String(r.month || "").trim().toLowerCase();
-        const y = String(r.year || "").trim();
-        const p = String(r.partyName || "").trim().toLowerCase();
-        const b = String(r.bearingNo || "").trim().toLowerCase();
-        return existingKeys.has(`${u}|${m}|${y}|${p}|${b}`);
-      });
-
-      if (duplicates.length > 0) {
-        setDuplicateCount(duplicates.length);
-        setIsUploading(false); // Close upload progress overlay so modal is cleanly accessible
-        setUploadProgress(null);
-        setShowDuplicateModal(true);
-      } else {
-        submitImportCheck(finalRows, "overwrite");
+      if (uploadMode === "new" && records.length > 0 && !window.confirm("Replace all historical production records with this file? Saved plans remain unchanged until you generate a new plan.")) {
+        setTempUploadRows([]); setIsUploading(false); setUploadProgress(null); return;
       }
+      await submitImportCheck(finalRows, uploadMode);
 
     } catch (err) {
       console.error("Row processing error:", err);
@@ -1684,88 +1619,20 @@ export default function Home() {
     }
   };
 
-  const handleResolveDuplicates = (action) => {
-    setShowDuplicateModal(false);
-    if (action === "cancel") {
-      setTempUploadRows([]);
-      setUploaderPreview([]);
-      setIsUploading(false);
-      setUploadProgress(null);
-      return;
-    }
-
-    let rowsToUpload = tempUploadRows;
-    if (action === "skip") {
-      const existingKeys = new Set(records.map(r => 
-        `${String(r.unit || '').trim().toLowerCase()}|${String(r.month || '').trim().toLowerCase()}|${String(r.year || '').trim()}|${String(r.partyName || '').trim().toLowerCase()}|${String(r.bearingNo || '').trim().toLowerCase()}`
-      ));
-      rowsToUpload = tempUploadRows.filter(r => 
-        !existingKeys.has(`${String(r.unit || '').trim().toLowerCase()}|${String(r.month || '').trim().toLowerCase()}|${String(r.year || '').trim()}|${String(r.partyName || '').trim().toLowerCase()}|${String(r.bearingNo || '').trim().toLowerCase()}`)
-      );
-
-      if (rowsToUpload.length === 0) {
-        alert("All uploaded records were duplicates and have been skipped.");
-        setTempUploadRows([]);
-        setIsUploading(false);
-        setUploadProgress(null);
-        return;
-      }
-    }
-
-    submitImportCheck(rowsToUpload, action || "overwrite");
-  };
-
-  const submitImportCheck = async (rowsToUpload, action = "overwrite") => {
+  const submitImportCheck = async (rowsToUpload, mode) => {
     setIsUploading(true);
-    setUploadProgress({
-      text: `Syncing ${rowsToUpload.length.toLocaleString()} records with MongoDB...`,
-      percent: 35,
-      remaining: "Writing batch data..."
-    });
-
+    setUploadProgress({ text: 'Saving records...', percent: 50, remaining: 'Checking duplicates on the server...' });
     try {
-      const BATCH_SIZE = 1000;
-      let totalInserted = 0;
-      let totalUpdated = 0;
-
-      for (let i = 0; i < rowsToUpload.length; i += BATCH_SIZE) {
-        const batch = rowsToUpload.slice(i, i + BATCH_SIZE);
-        const progressPct = Math.round(((i + batch.length) / rowsToUpload.length) * 100);
-        
-        setUploadProgress({
-          text: `Processed ${Math.min(i + batch.length, rowsToUpload.length).toLocaleString()} of ${rowsToUpload.length.toLocaleString()} records`,
-          percent: progressPct,
-          remaining: progressPct < 100 ? "Syncing batches to cloud database..." : "Finalizing data indexing..."
-        });
-
-        const res = await fetch('/api/records', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ rows: batch, action: 'overwrite' })
-        });
-        const data = await res.json();
-        if (!data.success) {
-          throw new Error(data.error || "Batch ingestion failed");
-        }
-        totalInserted += (data.insertedCount || 0);
-        totalUpdated += (data.updatedCount || 0);
-      }
-
+      const res = await fetch('/api/records', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rows: rowsToUpload, mode })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.success) throw new Error(data.error || 'Import failed');
       await fetchRecords();
-
-      if (action === "skip") {
-        alert(`Successfully ingested new records (skipped duplicates)! Total new records added: ${rowsToUpload.length.toLocaleString()}`);
-      } else {
-        alert(`Successfully synced spreadsheet records! (New records appended: ${totalInserted}, Matching records overwritten: ${totalUpdated})`);
-      }
-    } catch (err) {
-      console.error("Import error:", err);
-      alert("Import request failed: " + err.message);
-    } finally {
-      setTempUploadRows([]);
-      setIsUploading(false);
-      setUploadProgress(null);
-    }
+      alert((mode === 'new' ? 'Dataset replaced' : 'Data appended') + '. Added: ' + data.insertedCount + '. Duplicates skipped: ' + (data.skippedCount || 0) + '.');
+    } catch (err) { alert('Import request failed: ' + err.message); }
+    finally { setTempUploadRows([]); setIsUploading(false); setUploadProgress(null); }
   };
 
   const handleDeleteAllRecords = async () => {
@@ -3388,9 +3255,19 @@ export default function Home() {
             <div className="uploader-card">
               <h3 style={{fontSize: "1.1rem", borderLeft: "3px solid var(--color-primary)", paddingLeft: "10px"}}>Ingest Production Data</h3>
               <p style={{fontSize: "0.85rem", color: "var(--text-muted)"}}>
-                Upload actual historical CSV or Excel templates. The system will parse column mappings, check for negative figures, GST validation, and trigger duplicate conflicts overlay.
+                Upload actual historical CSV or Excel templates. The system will parse column mappings, check for negative figures, GST validation, and check duplicates on the server.
               </p>
               
+              <label style={{ display: 'block', margin: '16px 0' }}>
+                Upload mode
+                <select value={uploadMode} onChange={e => setUploadMode(e.target.value)} disabled={!isAdmin || isUploading} style={{ marginLeft: '12px', padding: '8px' }}>
+                  <option value="new">New file (replace historical data)</option>
+                  <option value="append">Append data (keep existing records)</option>
+                </select>
+              </label>
+              <p style={{ fontSize: '0.85rem', color: 'var(--text-muted)' }}>
+                {uploadMode === 'new' ? 'Replaces historical data with this file. Generate a new plan to use the new data.' : 'Adds new monthly records. Existing unit, month, year, party and bearing combinations are skipped, even if you upload the full history again.'}
+              </p>
               <div 
                 className={`dropzone ${isDragOver ? "dragover" : ""} ${!isAdmin ? "role-restricted-dropzone" : ""}`}
                 title={!isAdmin ? "🔒 Access Restricted: You do not have permission to upload production data (Administrator role required)" : "Drag & drop or click to select spreadsheet"}
@@ -4132,7 +4009,7 @@ export default function Home() {
                   </span>
                 </h4>
                 <p style={{ margin: 0, fontSize: "0.8rem", color: "var(--text-muted)" }}>
-                  Historical actual production compared between {activePlan.planningPeriod} baseline months prior to {MONTH_NAMES[(activePlan.startMonth || startMonth) - 1]} {activePlan.startYear || startYear} (CY: {cyBaselineFormatted}) and the previous year's planned period (PY: {pyBaselineFormatted}).
+                  Historical actual production compared between {activePlan.planningPeriod} baseline months ending at {MONTH_NAMES[(activePlan.startMonth || startMonth) - 1]} {activePlan.startYear || startYear} (CY: {cyBaselineFormatted}) and the period after the start month in the previous year (PY: {pyBaselineFormatted}).
                 </p>
               </div>
 
@@ -4472,7 +4349,7 @@ export default function Home() {
                             )}
                           </div>
                           <div style={{ fontSize: "0.72rem", color: "#94a3b8", marginBottom: "6px" }}>
-                            Past {curPlanPeriod} completed months:
+                            {curPlanPeriod} months including the start month:
                           </div>
                           <div style={{
                             fontSize: "0.82rem",
@@ -5504,55 +5381,7 @@ export default function Home() {
           </div>
         </div>
       )}
-      {showDuplicateModal && (
-        <div className="modal-overlay active">
-          <div className="modal-box">
-            <div className="modal-title" style={{ color: "var(--color-warning)", borderBottom: "1px solid var(--border-color)", paddingBottom: "10px", marginBottom: "15px" }}>
-              <span className="material-icons-round" style={{ verticalAlign: "middle", marginRight: "6px" }}>warning</span>
-              Duplicate Records Detected
-            </div>
-            <div className="modal-body" style={{ color: "var(--text-main)" }}>
-              <p style={{ marginBottom: "12px" }}>
-                The upload engine detected <strong>{duplicateCount} duplicate production records</strong> in your spreadsheet.
-              </p>
-              <p style={{ fontSize: "0.85rem", color: "var(--text-muted)", marginBottom: "16px" }}>
-                Matching records share the same Unit, Year, Month, Party Name, and Bearing Catalog Number. Please select how you want to handle them:
-              </p>
-              <div className="duplicate-options-list" style={{ display: "flex", flexDirection: "column", gap: "10px", fontSize: "0.85rem" }}>
-                <div style={{ padding: "10px", background: "rgba(16, 185, 129, 0.08)", border: "1px solid rgba(16, 185, 129, 0.2)", borderRadius: "6px" }}>
-                  <strong style={{ color: "var(--color-success)" }}>Overwrite Matching & Append New (Recommended):</strong> Updates existing records for matching bearing numbers & dates with your spreadsheet figures, and appends any brand new records.
-                </div>
-                <div style={{ padding: "10px", background: "rgba(139, 92, 246, 0.08)", border: "1px solid rgba(139, 92, 246, 0.2)", borderRadius: "6px" }}>
-                  <strong style={{ color: "var(--color-primary)" }}>Skip Duplicates:</strong> Keeps existing records untouched and only uploads brand new records.
-                </div>
-              </div>
-            </div>
-            <div className="modal-actions" style={{ borderTop: "1px solid var(--border-color)", paddingTop: "15px", marginTop: "20px" }}>
-              <button 
-                type="button" 
-                className="btn btn-secondary" 
-                onClick={() => handleResolveDuplicates("cancel")}
-              >
-                Cancel
-              </button>
-              <button 
-                type="button" 
-                className="btn btn-outline" 
-                onClick={() => handleResolveDuplicates("skip")}
-              >
-                Skip Duplicates
-              </button>
-              <button 
-                type="button" 
-                className="btn btn-primary" 
-                onClick={() => handleResolveDuplicates("overwrite")}
-              >
-                Overwrite Matching & Append New
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
+
 
       {/* DELETE CONFIRMATION MODAL */}
       {showDeleteModal && (

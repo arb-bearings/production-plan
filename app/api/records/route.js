@@ -3,7 +3,7 @@ import dbConnect from '@/lib/db';
 import Record from '@/models/Record';
 import ProductionPlan from '@/models/ProductionPlan';
 import PlanItem from '@/models/PlanItem';
-import { generateHistoricalRecords } from '@/lib/mock-data-generator';
+import { importRecords } from '@/lib/record-import';
 
 export async function GET(request) {
   try {
@@ -35,94 +35,12 @@ export async function POST(request) {
   try {
     await dbConnect();
     const body = await request.json();
-    const { rows, action } = body;
-
-    if (!rows || !Array.isArray(rows)) {
-      return NextResponse.json({ success: false, error: "Invalid rows data" }, { status: 400 });
-    }
-
-    // 1. Aggregate duplicate rows in the batch to avoid duplicate key or write conflicts inside bulkWrite
-    const aggregated = {};
-    for (const r of rows) {
-      const u = String(r.unit || '').trim();
-      const m = String(r.month || '').trim();
-      const y = parseInt(r.year, 10);
-      const p = String(r.partyName || '').trim();
-      const b = String(r.bearingNo || '').trim().toUpperCase();
-
-      if (!u || !m || isNaN(y) || !p || !b) continue;
-
-      const key = `${u.toLowerCase()}|${m.toLowerCase()}|${y}|${p.toLowerCase()}|${b.toLowerCase()}`;
-      if (!aggregated[key]) {
-        aggregated[key] = {
-          unit: u,
-          month: m,
-          year: y,
-          quarter: r.quarter || 'Q1',
-          partyName: p,
-          bearingNo: b,
-          category: r.category || 'General',
-          quantity: parseInt(r.quantity, 10) || 0,
-          basicValue: parseFloat(r.basicValue) || 0,
-          withGstValue: parseFloat(r.withGstValue) || 0
-        };
-      } else {
-        aggregated[key].quantity += (parseInt(r.quantity, 10) || 0);
-        aggregated[key].basicValue += (parseFloat(r.basicValue) || 0);
-        aggregated[key].withGstValue += (parseFloat(r.withGstValue) || 0);
-      }
-    }
-
-    const bulkOps = Object.values(aggregated).map(r => ({
-      updateOne: {
-        filter: {
-          unit: r.unit,
-          month: r.month,
-          year: r.year,
-          partyName: r.partyName,
-          bearingNo: r.bearingNo
-        },
-        update: {
-          $set: {
-            quantity: r.quantity,
-            basicValue: r.basicValue || 0,
-            withGstValue: r.withGstValue || 0,
-            category: r.category,
-            quarter: r.quarter,
-            unit: r.unit,
-            month: r.month,
-            year: r.year,
-            partyName: r.partyName,
-            bearingNo: r.bearingNo
-          }
-        },
-        upsert: true
-      }
-    }));
-
-    let insertedCount = 0;
-    let updatedCount = 0;
-
-    if (bulkOps.length > 0) {
-      const CHUNK_SIZE = 1500;
-      for (let i = 0; i < bulkOps.length; i += CHUNK_SIZE) {
-        const chunk = bulkOps.slice(i, i + CHUNK_SIZE);
-        const result = await Record.bulkWrite(chunk, { ordered: false });
-        insertedCount += (result.upsertedCount || 0);
-        updatedCount += (result.matchedCount || 0);
-      }
-    }
-
-    return NextResponse.json({
-      success: true,
-      status: 'success',
-      insertedCount,
-      updatedCount
-    });
+    const result = await importRecords(Record, body.rows, body.mode || (body.action === 'skip' ? 'append' : 'overwrite'));
+    return NextResponse.json({ success: true, ...result });
 
   } catch (error) {
     console.error("POST records error:", error);
-    return NextResponse.json({ success: false, error: error.message }, { status: 500 });
+    return NextResponse.json({ success: false, error: error.message }, { status: error.status || 500 });
   }
 }
 

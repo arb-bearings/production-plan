@@ -1,0 +1,38 @@
+import assert from 'node:assert/strict';
+import { readFile, mkdtemp } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import mongoose from 'mongoose';
+const load = async file => import('data:text/javascript;base64,' + Buffer.from(await readFile(new URL(file, import.meta.url), 'utf8')).toString('base64'));
+const { getBaselineMonths, getPreviousYearForwardMonths, calculateRollingBaseline } = await load('../lib/planning-engine.js');
+const { importRecords } = await load('../lib/record-import.js');
+assert.deepEqual(getBaselineMonths(11, 2026, 6).map(m => [m.monthNum, m.year]), [[6,2026],[7,2026],[8,2026],[9,2026],[10,2026],[11,2026]]);
+assert.deepEqual(getPreviousYearForwardMonths(11, 2026, 6).map(m => [m.monthNum,m.year]), [[12,2025],[1,2026],[2,2026],[3,2026],[4,2026],[5,2026]]);
+assert.deepEqual(getBaselineMonths(1,2026,2).map(m => [m.monthNum,m.year]), [[12,2025],[1,2026]]);
+assert.deepEqual(getPreviousYearForwardMonths(12,2026,2).map(m => [m.monthNum,m.year]), [[1,2026],[2,2026]]);
+const row = { unit: 'Unit 1', month: 'November', year: 2026, partyName: 'Buyer', bearingNo: 'ABC', category: 'General', quarter: 'Q4', quantity: 100 };
+const baseline = calculateRollingBaseline([row, {...row, month:'May',quantity:50}, {...row, year:2025,quantity:9999}],[],11,2026,6,0);
+assert.equal(baseline.recentTotal,100); assert.equal(baseline.previousTotal,50);
+console.log('PASS: month windows, year boundaries and baseline totals');
+const dbpath = await mkdtemp(path.join(tmpdir(),'production-import-test-'));
+const executable = path.join(process.env.USERPROFILE,'mongodb','mongodb-win32-x86_64-windows-7.0.12','bin','mongod.exe');
+const proc = spawn(executable,['--dbpath',dbpath,'--port','27029','--bind_ip','127.0.0.1'],{windowsHide:true,stdio:['ignore','pipe','pipe']});
+try {
+  await new Promise((resolve,reject)=>{ const timer=setTimeout(()=>reject(Error('Test MongoDB startup timeout')),20000); proc.on('error',reject); proc.stdout.on('data',data=>{if(data.toString().includes('Waiting for connections')){clearTimeout(timer);resolve();}}); });
+  await mongoose.connect('mongodb://127.0.0.1:27029/import_regression');
+  const {default:Record} = await import('../models/Record.js');
+  assert.equal((await importRecords(Record,[row],'append')).insertedCount,1);
+  assert.equal((await importRecords(Record,[{...row,unit:' unit 1 ',partyName:'BUYER',quantity:999}],'append')).skippedCount,1);
+  assert.equal((await Record.findOne()).quantity,100);
+  const december={...row,month:'December',quantity:200};
+  assert.equal((await importRecords(Record,[row,december],'append')).insertedCount,1);
+  assert.equal((await importRecords(Record,[row,december],'append')).skippedCount,2);
+  assert.equal(await Record.countDocuments(),2);
+  assert.equal((await importRecords(Record,[december,december],'new')).insertedCount,1);
+  assert.equal(await Record.countDocuments(),1); assert.equal((await Record.findOne()).quantity,400);
+  await assert.rejects(importRecords(Record,[{...row,quantity:-1}],'new'));
+  await assert.rejects(importRecords(Record,[],'new'));
+  assert.equal((await Record.findOne()).quantity,400);
+  console.log('PASS: actual MongoDB append, normalized duplicates, repeated full-history upload, replacement, aggregation and invalid replacement preservation');
+} finally { await mongoose.disconnect(); proc.kill(); }
